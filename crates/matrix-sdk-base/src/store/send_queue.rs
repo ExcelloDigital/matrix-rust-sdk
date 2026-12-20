@@ -25,6 +25,7 @@ use ruma::{
     events::{
         AnyMessageLikeEventContent, MessageLikeEventContent as _, RawExt as _,
         room::{MediaSource, message::RoomMessageEventContent},
+        sticker::StickerEventContent,
     },
     serde::Raw,
 };
@@ -300,6 +301,22 @@ pub enum DependentQueuedRequestKind {
         extra_content: Option<serde_json::Map<String, serde_json::Value>>,
     },
 
+    /// Finish a sticker upload by updating references to the media cache and
+    /// sending the final sticker event with the remote MXC URI, or the
+    /// encrypted file in an encrypted room.
+    FinishStickerUpload {
+        /// Local echo for the sticker (containing the local MXC URIs).
+        ///
+        /// `Box` the local echo so that it reduces the size of the whole enum.
+        local_echo: Box<StickerEventContent>,
+
+        /// Transaction id for the file upload.
+        file_upload: OwnedTransactionId,
+
+        /// Information about the thumbnail, if present.
+        thumbnail_info: Option<FinishUploadThumbnailInfo>,
+    },
+
     /// Finish a gallery upload by updating references to the media cache and
     /// sending the final gallery event with the remote MXC URIs.
     #[cfg(feature = "unstable-msc4274")]
@@ -537,8 +554,9 @@ impl DependentQueuedRequest {
                 // upload producing a new MXC ID).
                 false
             }
-            DependentQueuedRequestKind::FinishUpload { .. } => {
-                // This one graduates into a new media event.
+            DependentQueuedRequestKind::FinishUpload { .. }
+            | DependentQueuedRequestKind::FinishStickerUpload { .. } => {
+                // These graduate into a new media or sticker event.
                 true
             }
             #[cfg(feature = "unstable-msc4274")]
@@ -563,9 +581,10 @@ impl fmt::Debug for QueuedRequest {
 
 #[cfg(test)]
 mod tests {
+    use ruma::{MilliSecondsSinceUnixEpoch, TransactionId};
     use strass::assert_let;
 
-    use super::DependentQueuedRequestKind;
+    use super::{ChildTransactionId, DependentQueuedRequest, DependentQueuedRequestKind};
 
     #[cfg(feature = "unstable-msc4274")]
     #[test]
@@ -606,5 +625,42 @@ mod tests {
             );
             assert_eq!(deserialized, reason);
         }
+    }
+
+    #[test]
+    fn test_finish_sticker_upload_storage_format() {
+        let stored = serde_json::json!({
+            "FinishStickerUpload": {
+                "local_echo": {
+                    "body": "Happy face",
+                    "info": { "mimetype": "image/png", "h": 256, "w": 256 },
+                    "url": "mxc://send-queue.localhost/file",
+                },
+                "file_upload": "file",
+                "thumbnail_info": { "txn": "thumbnail", "width": 64, "height": 64 },
+            }
+        });
+
+        let kind: DependentQueuedRequestKind = serde_json::from_value(stored.clone()).unwrap();
+        assert_let!(
+            DependentQueuedRequestKind::FinishStickerUpload {
+                local_echo,
+                file_upload,
+                thumbnail_info: Some(thumbnail_info),
+            } = &kind
+        );
+        assert_eq!(local_echo.body, "Happy face");
+        assert_eq!(file_upload, "file");
+        assert_eq!(thumbnail_info.txn, "thumbnail");
+        assert_eq!(serde_json::to_value(&kind).unwrap(), stored);
+
+        let request = DependentQueuedRequest {
+            own_transaction_id: ChildTransactionId::new(),
+            kind,
+            parent_transaction_id: TransactionId::new(),
+            parent_key: None,
+            created_at: MilliSecondsSinceUnixEpoch::now(),
+        };
+        assert!(request.is_own_event());
     }
 }

@@ -90,7 +90,8 @@
 //! - A [`QueuedRequest`] is pushed to upload the file's media
 //!   ([`QueuedRequestKind::MediaUpload`]).
 //! - A [`DependentQueuedRequest`] is pushed to finish the upload
-//!   ([`DependentQueuedRequestKind::FinishUpload`]).
+//!   ([`DependentQueuedRequestKind::FinishUpload`], or
+//!   [`DependentQueuedRequestKind::FinishStickerUpload`] for a sticker).
 //!
 //! What is expected to happen, if all goes well, is the following:
 //!
@@ -2358,6 +2359,26 @@ impl QueueStorage {
                     ))
                 }
 
+                DependentQueuedRequestKind::FinishStickerUpload {
+                    local_echo,
+                    file_upload,
+                    thumbnail_info,
+                } => {
+                    let serialized_event =
+                        SerializableEventContent::new(&(*local_echo).into()).ok()?;
+
+                    // Materialize as an event local echo.
+                    Some(Self::create_media_local_echo(
+                        dep.own_transaction_id,
+                        room,
+                        dep.created_at,
+                        serialized_event,
+                        file_upload,
+                        thumbnail_info,
+                        &mut media_upload_errors,
+                    ))
+                }
+
                 #[cfg(feature = "unstable-msc4274")]
                 DependentQueuedRequestKind::FinishGallery {
                     local_echo,
@@ -2712,6 +2733,27 @@ impl QueueStorage {
                     file_upload,
                     thumbnail_info,
                     extra_content,
+                    new_updates,
+                )
+                .await?;
+            }
+
+            DependentQueuedRequestKind::FinishStickerUpload {
+                local_echo,
+                file_upload,
+                thumbnail_info,
+            } => {
+                let Some(parent_key) = parent_key else {
+                    // Not finished yet, we should retry later => false.
+                    return Ok(false);
+                };
+                self.handle_dependent_finish_sticker_upload(
+                    client,
+                    dependent_request.own_transaction_id.into(),
+                    parent_key,
+                    *local_echo,
+                    file_upload,
+                    thumbnail_info,
                     new_updates,
                 )
                 .await?;
@@ -3507,6 +3549,7 @@ fn canonicalize_dependent_requests(
 
             DependentQueuedRequestKind::UploadFileOrThumbnail { .. }
             | DependentQueuedRequestKind::FinishUpload { .. }
+            | DependentQueuedRequestKind::FinishStickerUpload { .. }
             | DependentQueuedRequestKind::ReactEvent { .. } => {
                 // These requests can't be canonicalized, push them as is.
                 prevs.push(d);

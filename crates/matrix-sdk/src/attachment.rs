@@ -22,8 +22,9 @@ use ruma::{
         Mentions,
         room::{
             ImageInfo, ThumbnailInfo,
-            message::{AudioInfo, FileInfo, TextMessageEventContent, VideoInfo},
+            message::{AudioInfo, FileInfo, Relation, TextMessageEventContent, VideoInfo},
         },
+        sticker::StickerEventContentWithoutRelation,
     },
 };
 
@@ -100,16 +101,22 @@ pub enum AttachmentInfo {
     Voice(BaseAudioInfo),
 }
 
+impl From<BaseImageInfo> for ImageInfo {
+    fn from(info: BaseImageInfo) -> Self {
+        assign!(ImageInfo::new(), {
+            height: info.height,
+            width: info.width,
+            size: info.size,
+            blurhash: info.blurhash,
+            is_animated: info.is_animated,
+        })
+    }
+}
+
 impl From<AttachmentInfo> for ImageInfo {
     fn from(info: AttachmentInfo) -> Self {
         match info {
-            AttachmentInfo::Image(info) => assign!(ImageInfo::new(), {
-                height: info.height,
-                width: info.width,
-                size: info.size,
-                blurhash: info.blurhash,
-                is_animated: info.is_animated,
-            }),
+            AttachmentInfo::Image(info) => info.into(),
             _ => ImageInfo::new(),
         }
     }
@@ -296,6 +303,70 @@ impl AttachmentConfig {
         extra_content: Option<serde_json::Map<String, serde_json::Value>>,
     ) -> Self {
         self.extra_content = extra_content;
+        self
+    }
+}
+
+/// Configuration for sending a sticker, whose image is uploaded with the
+/// event.
+#[derive(Debug, Default)]
+pub struct StickerConfig {
+    /// A fixed transaction id to be used for sending this sticker.
+    ///
+    /// Otherwise, a random one will be generated.
+    pub txn_id: Option<OwnedTransactionId>,
+
+    /// Metadata about the sticker's image.
+    pub info: Option<BaseImageInfo>,
+
+    /// An optional thumbnail to send with the sticker.
+    pub thumbnail: Option<Thumbnail>,
+
+    /// The relation of the sticker to another event, for instance to send it
+    /// in a thread.
+    pub relates_to: Option<Relation<StickerEventContentWithoutRelation>>,
+}
+
+impl StickerConfig {
+    /// Create a new empty `StickerConfig`.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the transaction ID to send.
+    ///
+    /// # Arguments
+    ///
+    /// - `txn_id` - A unique ID that can be attached to a `MessageEvent` held
+    ///   in its unsigned field as `transaction_id`. If not given, one is
+    ///   created for the message.
+    #[must_use]
+    pub fn txn_id(mut self, txn_id: OwnedTransactionId) -> Self {
+        self.txn_id = Some(txn_id);
+        self
+    }
+
+    /// Set the metadata of the sticker's image.
+    #[must_use]
+    pub fn info(mut self, info: BaseImageInfo) -> Self {
+        self.info = Some(info);
+        self
+    }
+
+    /// Set the thumbnail to send.
+    #[must_use]
+    pub fn thumbnail(mut self, thumbnail: Option<Thumbnail>) -> Self {
+        self.thumbnail = thumbnail;
+        self
+    }
+
+    /// Set the relation of the sticker to another event.
+    #[must_use]
+    pub fn relates_to(
+        mut self,
+        relates_to: Option<Relation<StickerEventContentWithoutRelation>>,
+    ) -> Self {
+        self.relates_to = relates_to;
         self
     }
 }

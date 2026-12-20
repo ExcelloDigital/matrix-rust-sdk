@@ -37,16 +37,17 @@ use mime::Mime;
 #[cfg(feature = "unstable-msc4274")]
 use ruma::events::room::message::{GalleryItemType, GalleryMessageEventContent};
 use ruma::{
-    EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedTransactionId, TransactionId,
+    EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedTransactionId, TransactionId, assign,
     events::{
         AnyMessageLikeEventContent, Mentions,
         room::{
-            MediaSource, ThumbnailInfo,
+            ImageInfo, MediaSource, ThumbnailInfo,
             message::{
                 FormattedBody, MessageType, Relation, ReplacementMetadata, RoomMessageEventContent,
                 RoomMessageEventContentWithoutRelation,
             },
         },
+        sticker::StickerEventContent,
     },
 };
 use tracing::{Span, debug, error, instrument, trace, warn};
@@ -54,7 +55,7 @@ use tracing::{Span, debug, error, instrument, trace, warn};
 use super::{QueueStorage, QueueThumbnailInfo, RoomSendQueue, RoomSendQueueError};
 use crate::{
     Client, Media, Room,
-    attachment::{AttachmentConfig, Thumbnail},
+    attachment::{AttachmentConfig, StickerConfig, Thumbnail},
     room::edit::{update_media_caption, validate_attachment_edit},
     send_queue::{
         LocalEcho, LocalEchoContent, MediaHandles, RoomSendQueueStorageError, RoomSendQueueUpdate,
@@ -371,6 +372,111 @@ impl RoomSendQueue {
                         .map_err(RoomSendQueueStorageError::JsonSerialization)?,
                     extra_content,
                 )?,
+                send_handle: send_handle.clone(),
+                send_error: None,
+            },
+        }));
+
+        Ok(send_handle)
+    }
+
+    /// Queues a sticker to be sent to the room, using the send queue.
+    ///
+    /// The sticker's image is uploaded first, like an attachment's: in an
+    /// encrypted room, it is encrypted before being uploaded, and the
+    /// `m.sticker` event refers to the encrypted file.
+    ///
+    /// This returns quickly (without sending or uploading anything), and will
+    /// push the event to be sent into a queue, handled in the background.
+    ///
+    /// Callers are expected to consume [`RoomSendQueueUpdate`] via calling the
+    /// [`Self::subscribe()`] method to get updates about the sending of that
+    /// event.
+    ///
+    /// The image and its optional thumbnail are stored in the media cache and
+    /// can be retrieved at any time, by calling [`Media::get_media_content()`]
+    /// with the `MediaSource` that can be found in the local or remote echo,
+    /// and using a `MediaFormat::File`.
+    #[instrument(skip_all, fields(event_txn))]
+    pub async fn send_sticker(
+        &self,
+        body: impl Into<String>,
+        content_type: Mime,
+        data: Vec<u8>,
+        config: StickerConfig,
+    ) -> Result<SendHandle, RoomSendQueueError> {
+        let Some(room) = self.inner.room.get() else {
+            return Err(RoomSendQueueError::RoomDisappeared);
+        };
+
+        if room.state() != RoomState::Joined {
+            return Err(RoomSendQueueError::RoomNotJoined);
+        }
+
+        let StickerConfig { txn_id, info, thumbnail, relates_to } = config;
+        let upload_file_txn = TransactionId::new();
+        let send_event_txn = txn_id.map_or_else(ChildTransactionId::new, Into::into);
+
+        Span::current().record("event_txn", tracing::field::display(&*send_event_txn));
+        debug!(%content_type, %upload_file_txn, "sending a sticker");
+
+        let file_media_request = Media::make_local_file_media_request(&upload_file_txn);
+
+        let MediaCacheResult { upload_thumbnail_txn, event_thumbnail_info, queue_thumbnail_info } =
+            RoomSendQueue::cache_media(&room, data, thumbnail, &file_media_request).await?;
+
+        // Create the content for the sticker event.
+        let (thumbnail_source, thumbnail_info) = event_thumbnail_info.unzip();
+        let info = assign!(info.map(ImageInfo::from).unwrap_or_default(), {
+            mimetype: Some(content_type.as_ref().to_owned()),
+            thumbnail_source,
+            thumbnail_info,
+        });
+        let event_content = assign!(
+            StickerEventContent::with_source(
+                body.into(),
+                info,
+                file_media_request.source.clone().into(),
+            ),
+            { relates_to }
+        );
+
+        let created_at = MilliSecondsSinceUnixEpoch::now();
+
+        // Save requests in the queue storage.
+        self.inner
+            .queue
+            .push_media(
+                content_type,
+                send_event_txn.clone().into(),
+                created_at,
+                upload_file_txn.clone(),
+                file_media_request,
+                queue_thumbnail_info,
+                |thumbnail_info| DependentQueuedRequestKind::FinishStickerUpload {
+                    local_echo: Box::new(event_content.clone()),
+                    file_upload: upload_file_txn.clone(),
+                    thumbnail_info,
+                },
+            )
+            .await?;
+
+        trace!("manager sends a sticker to the background task");
+
+        self.inner.notifier.notify_one();
+
+        let send_handle = SendHandle {
+            room: self.clone(),
+            transaction_id: send_event_txn.clone().into(),
+            media_handles: vec![MediaHandles { upload_thumbnail_txn, upload_file_txn }],
+            created_at,
+        };
+
+        self.send_update(RoomSendQueueUpdate::NewLocalEvent(LocalEcho {
+            transaction_id: send_event_txn.into(),
+            content: LocalEchoContent::Event {
+                serialized_event: SerializableEventContent::new(&event_content.into())
+                    .map_err(RoomSendQueueStorageError::JsonSerialization)?,
                 send_handle: send_handle.clone(),
                 send_error: None,
             },
@@ -843,6 +949,36 @@ impl QueueStorage {
                 .map_err(RoomSendQueueStorageError::JsonSerialization)?,
             extra_content,
         )?;
+
+        self.queue_media_event_after_upload(client, event_txn, new_content, new_updates).await
+    }
+
+    /// Consumes a finished sticker upload and queues sending of the final
+    /// sticker event.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn handle_dependent_finish_sticker_upload(
+        &self,
+        client: &Client,
+        event_txn: OwnedTransactionId,
+        parent_key: SentRequestKey,
+        mut local_echo: StickerEventContent,
+        file_upload_txn: OwnedTransactionId,
+        thumbnail_info: Option<FinishUploadThumbnailInfo>,
+        new_updates: &mut Vec<RoomSendQueueUpdate>,
+    ) -> Result<(), RoomSendQueueError> {
+        // Both uploads are ready: enqueue the sticker with its final data.
+        let sent_media = parent_key
+            .into_media()
+            .ok_or(RoomSendQueueError::StorageError(RoomSendQueueStorageError::InvalidParentKey))?;
+
+        update_media_cache_keys_after_upload(client, &file_upload_txn, thumbnail_info, &sent_media)
+            .await?;
+
+        local_echo.source = sent_media.file.into();
+        local_echo.info.thumbnail_source = sent_media.thumbnail;
+
+        let new_content = SerializableEventContent::new(&local_echo.into())
+            .map_err(RoomSendQueueStorageError::JsonSerialization)?;
 
         self.queue_media_event_after_upload(client, event_txn, new_content, new_updates).await
     }

@@ -6,7 +6,7 @@ use eyeball_im::VectorDiff;
 use matrix_sdk::attachment::{GalleryConfig, GalleryItemInfo};
 use matrix_sdk::{
     Client, MemoryStore, ThreadingSupport, assert_let_timeout,
-    attachment::{AttachmentConfig, AttachmentInfo, BaseImageInfo, Thumbnail},
+    attachment::{AttachmentConfig, AttachmentInfo, BaseImageInfo, StickerConfig, Thumbnail},
     authentication::matrix::MatrixSession,
     config::StoreConfig,
     event_cache::RoomEventCacheUpdate,
@@ -34,7 +34,7 @@ use ruma::{
     EventId, MxcUri, OwnedEventId, OwnedTransactionId, TransactionId, UserId, event_id,
     events::{
         AnyMessageLikeEventContent, AnySyncMessageLikeEvent, AnySyncTimelineEvent, Mentions,
-        MessageLikeEventContent as _,
+        MessageLikeEventContent as _, MessageLikeEventType,
         poll::unstable_start::{
             NewUnstablePollStartEventContent, UnstablePollAnswer, UnstablePollAnswers,
             UnstablePollStartContentBlock, UnstablePollStartEventContent,
@@ -47,6 +47,7 @@ use ruma::{
                 RoomMessageEventContent, TextMessageEventContent,
             },
         },
+        sticker::StickerMediaSource,
     },
     mxc_uri, owned_event_id, owned_mxc_uri, owned_user_id, room_id,
     serde::Raw,
@@ -166,9 +167,9 @@ async fn mock_edited_image_event(
 
 // A macro to assert on a stream of `RoomSendQueueUpdate`s.
 macro_rules! assert_update {
-    // Check the next stream event is a local echo for an uploaded media.
-    // Returns a tuple of (transaction_id, send_handle, room_message).
-    (($global_watch:ident, $watch:ident) => local echo event) => {{
+    // Check the next stream event is a local echo for an event.
+    // Returns a tuple of (transaction_id, send_handle, content).
+    (($global_watch:ident, $watch:ident) => local echo content) => {{
         assert_let!(
             Ok(Ok(RoomSendQueueUpdate::NewLocalEvent(LocalEcho {
                 content: LocalEchoContent::Event {
@@ -182,9 +183,14 @@ macro_rules! assert_update {
         );
         assert_matches!($global_watch.recv().await, Ok(SendQueueUpdate { update: RoomSendQueueUpdate::NewLocalEvent(_), .. }));
 
-        let content = serialized_event.deserialize().unwrap();
-        assert_let!(AnyMessageLikeEventContent::RoomMessage(room_message) = content);
+        (txn, send_handle, serialized_event.deserialize().unwrap())
+    }};
 
+    // Check the next stream event is a local echo for an uploaded media.
+    // Returns a tuple of (transaction_id, send_handle, room_message).
+    (($global_watch:ident, $watch:ident) => local echo event) => {{
+        let (txn, send_handle, content) = assert_update!(($global_watch, $watch) => local echo content);
+        assert_let!(AnyMessageLikeEventContent::RoomMessage(room_message) = content);
         (txn, send_handle, room_message)
     }};
 
@@ -296,8 +302,8 @@ macro_rules! assert_update {
     }};
 
     // Check the next stream event is an edit event, and that the transaction id
-    // is the one we expect.
-    (($global_watch:ident, $watch:ident) => edit local echo { txn = $transaction_id:expr }) => {{
+    // is the one we expect. Returns the new content.
+    (($global_watch:ident, $watch:ident) => edit local echo content { txn = $transaction_id:expr }) => {{
         assert_let!(
             Ok(Ok(RoomSendQueueUpdate::ReplacedLocalEvent {
                 transaction_id: txn,
@@ -308,9 +314,14 @@ macro_rules! assert_update {
 
         assert_eq!(txn, $transaction_id);
 
-        let content = serialized_event.deserialize().unwrap();
-        assert_let!(AnyMessageLikeEventContent::RoomMessage(_msg) = content);
+        serialized_event.deserialize().unwrap()
+    }};
 
+    // Check the next stream event is an edit event of a room message, and that
+    // the transaction id is the one we expect.
+    (($global_watch:ident, $watch:ident) => edit local echo { txn = $transaction_id:expr }) => {{
+        let content = assert_update!(($global_watch, $watch) => edit local echo content { txn = $transaction_id });
+        assert_let!(AnyMessageLikeEventContent::RoomMessage(_msg) = content);
         _msg
     }};
 
@@ -3400,6 +3411,242 @@ async fn test_media_upload_with_extra_content() {
     assert_eq!(body["url"], json!("mxc://sdk.rs/media"));
     assert_eq!(body["info"]["com.example.nested"], json!({ "title": "hello" }));
     assert_eq!(body["info"]["mimetype"], json!("image/jpeg"));
+}
+
+#[async_test]
+async fn test_sticker_upload() {
+    let mock = MatrixMockServer::new().await;
+
+    // Mark the room as joined.
+    let room_id = room_id!("!a:b.c");
+    let client = mock.client_builder().build().await;
+    let room = mock.sync_joined_room(&client, room_id).await;
+
+    let q = room.send_queue();
+    let mut global_watch = client.send_queue().subscribe();
+
+    let (local_echoes, mut watch) = q.subscribe().await.unwrap();
+    assert!(local_echoes.is_empty());
+
+    // ----------------------
+    //
+    // Create the sticker to send, with a thumbnail.
+    let thumbnail = Thumbnail {
+        data: b"thumbnail".to_vec(),
+        content_type: mime::IMAGE_PNG,
+        height: uint!(64),
+        width: uint!(64),
+        size: uint!(9),
+    };
+    let info = BaseImageInfo {
+        height: Some(uint!(256)),
+        width: Some(uint!(256)),
+        size: Some(uint!(11)),
+        ..Default::default()
+    };
+    let transaction_id = TransactionId::new();
+    let config =
+        StickerConfig::new().txn_id(transaction_id.clone()).info(info).thumbnail(Some(thumbnail));
+
+    // ----------------------
+    //
+    // Prepare endpoints.
+    mock.mock_authenticated_media_config().ok_default().mount().await;
+    mock.mock_room_state_encryption().plain().mount().await;
+    mock.mock_upload()
+        .expect_mime_type("image/png")
+        .ok(mxc_uri!("mxc://sdk.rs/thumbnail"))
+        .mock_once()
+        .mount()
+        .await;
+    mock.mock_upload()
+        .expect_mime_type("image/png")
+        .ok(mxc_uri!("mxc://sdk.rs/sticker"))
+        .mock_once()
+        .mount()
+        .await;
+    mock.mock_room_send()
+        .for_type(MessageLikeEventType::Sticker)
+        .body_matches_partial_json(json!({
+            "body": "Happy face",
+            "url": "mxc://sdk.rs/sticker",
+            "info": {
+                "mimetype": "image/png",
+                "h": 256,
+                "w": 256,
+                "thumbnail_url": "mxc://sdk.rs/thumbnail",
+            },
+        }))
+        .ok(event_id!("$1"))
+        .mock_once()
+        .mount()
+        .await;
+
+    // ----------------------
+    //
+    // Send the sticker.
+    q.send_sticker("Happy face", mime::IMAGE_PNG, b"hello world".to_vec(), config)
+        .await
+        .expect("queuing the sticker works");
+
+    // ----------------------
+    //
+    // Observe the local echo: a sticker referring to the send queue local
+    // storage.
+    let (txn, _send_handle, content) = assert_update!((global_watch, watch) => local echo content);
+    assert_eq!(txn, transaction_id);
+    assert_let!(AnyMessageLikeEventContent::Sticker(sticker) = content);
+    assert_eq!(sticker.body, "Happy face");
+    assert_eq!(sticker.info.height, Some(uint!(256)));
+    assert_eq!(sticker.info.width, Some(uint!(256)));
+    assert_eq!(sticker.info.mimetype.as_deref(), Some("image/png"));
+    assert_let!(Some(thumbnail_info) = &sticker.info.thumbnail_info);
+    assert_eq!(thumbnail_info.height, Some(uint!(64)));
+
+    assert_let!(StickerMediaSource::Plain(local_uri) = &sticker.source);
+    assert!(local_uri.to_string().starts_with("mxc://send-queue.localhost/"), "{local_uri}");
+
+    // The image is immediately available from the cache.
+    let file_media = client
+        .media()
+        .get_media_content(
+            &MediaRequestParameters {
+                source: MediaSource::Plain(local_uri.clone()),
+                format: MediaFormat::File,
+            },
+            true,
+        )
+        .await
+        .expect("media should be found");
+    assert_eq!(file_media, b"hello world");
+
+    // ----------------------
+    //
+    // The thumbnail and the image are uploaded, then the local echo refers to
+    // their final MXC URIs.
+    assert_update!((global_watch, watch) => uploaded {
+        related_to = transaction_id,
+        mxc = mxc_uri!("mxc://sdk.rs/thumbnail")
+    });
+    assert_update!((global_watch, watch) => uploaded {
+        related_to = transaction_id,
+        mxc = mxc_uri!("mxc://sdk.rs/sticker")
+    });
+
+    let content =
+        assert_update!((global_watch, watch) => edit local echo content { txn = transaction_id });
+    assert_let!(AnyMessageLikeEventContent::Sticker(sticker) = content);
+    assert_eq!(sticker.body, "Happy face");
+    assert_let!(StickerMediaSource::Plain(uri) = &sticker.source);
+    assert_eq!(uri, "mxc://sdk.rs/sticker");
+    assert_let!(Some(MediaSource::Plain(thumbnail_uri)) = &sticker.info.thumbnail_source);
+    assert_eq!(thumbnail_uri, "mxc://sdk.rs/thumbnail");
+
+    // The event is sent, at some point.
+    assert_update!((global_watch, watch) => sent {
+        txn = transaction_id,
+        event_id = event_id!("$1")
+    });
+
+    // That's all, folks!
+    assert!(watch.is_empty());
+}
+
+#[cfg(feature = "e2e-encryption")]
+#[async_test]
+async fn test_sticker_upload_in_encrypted_room() {
+    let mock = MatrixMockServer::new().await;
+
+    // Mark the room as joined.
+    let room_id = room_id!("!a:b.c");
+    let client = mock.client_builder().build().await;
+    let room = mock.sync_joined_room(&client, room_id).await;
+
+    let q = room.send_queue();
+    let mut global_watch = client.send_queue().subscribe();
+
+    let (local_echoes, mut watch) = q.subscribe().await.unwrap();
+    assert!(local_echoes.is_empty());
+
+    // ----------------------
+    //
+    // Prepare endpoints: the room is encrypted, so the image is uploaded as an
+    // encrypted file, and the sticker is sent encrypted.
+    mock.mock_authenticated_media_config().ok_default().mount().await;
+    mock.mock_room_state_encryption().encrypted().mount().await;
+    mock.mock_get_members().ok(Vec::new()).mock_once().mount().await;
+    mock.mock_upload()
+        .expect_mime_type("application/octet-stream")
+        .ok(mxc_uri!("mxc://sdk.rs/sticker"))
+        .mock_once()
+        .mount()
+        .await;
+    mock.mock_room_send()
+        .for_type(MessageLikeEventType::RoomEncrypted)
+        .ok(event_id!("$1"))
+        .mock_once()
+        .mount()
+        .await;
+
+    // ----------------------
+    //
+    // Send the sticker.
+    let info =
+        BaseImageInfo { height: Some(uint!(256)), width: Some(uint!(256)), ..Default::default() };
+    q.send_sticker(
+        "Happy face",
+        mime::IMAGE_PNG,
+        b"hello world".to_vec(),
+        StickerConfig::new().info(info),
+    )
+    .await
+    .expect("queuing the sticker works");
+
+    let (txn, _send_handle, content) = assert_update!((global_watch, watch) => local echo content);
+    assert_let!(AnyMessageLikeEventContent::Sticker(sticker) = content);
+    assert_let!(StickerMediaSource::Plain(local_uri) = &sticker.source);
+    assert!(local_uri.to_string().starts_with("mxc://send-queue.localhost/"), "{local_uri}");
+
+    // ----------------------
+    //
+    // The image is uploaded encrypted.
+    assert_let!(
+        Ok(Ok(RoomSendQueueUpdate::MediaUpload {
+            related_to,
+            file: Some(MediaSource::Encrypted(file)),
+            ..
+        })) = timeout(Duration::from_secs(1), watch.recv()).await
+    );
+    assert_eq!(related_to, txn);
+    assert_eq!(file.url, "mxc://sdk.rs/sticker");
+
+    // The sticker now refers to the encrypted file, not to a plain URI.
+    let content = assert_update!((global_watch, watch) => edit local echo content { txn = txn });
+    assert_let!(AnyMessageLikeEventContent::Sticker(sticker) = content);
+    assert_eq!(sticker.body, "Happy face");
+    assert_eq!(sticker.info.mimetype.as_deref(), Some("image/png"));
+    assert_let!(StickerMediaSource::Encrypted(encrypted) = &sticker.source);
+    assert_eq!(encrypted.url, "mxc://sdk.rs/sticker");
+
+    // The encrypted file can be read back, decrypted, from the cache.
+    let file_media = client
+        .media()
+        .get_media_content(
+            &MediaRequestParameters {
+                source: MediaSource::Encrypted(encrypted.clone()),
+                format: MediaFormat::File,
+            },
+            true,
+        )
+        .await
+        .expect("media should be found with its final source in the cache");
+    assert_eq!(file_media, b"hello world");
+
+    // The event is sent, at some point.
+    assert_update!((global_watch, watch) => sent { txn = txn, event_id = event_id!("$1") });
+
+    // That's all, folks!
+    assert!(watch.is_empty());
 }
 
 #[async_test]
