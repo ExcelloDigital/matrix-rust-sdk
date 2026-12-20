@@ -337,14 +337,18 @@ impl RoomSendQueue {
         self.inner
             .queue
             .push_media(
-                event_content.clone(),
                 content_type,
                 send_event_txn.clone().into(),
                 created_at,
                 upload_file_txn.clone(),
                 file_media_request,
                 queue_thumbnail_info,
-                extra_content.clone(),
+                |thumbnail_info| DependentQueuedRequestKind::FinishUpload {
+                    local_echo: Box::new(event_content.clone()),
+                    file_upload: upload_file_txn.clone(),
+                    thumbnail_info,
+                    extra_content: extra_content.clone(),
+                },
             )
             .await?;
 
@@ -779,6 +783,39 @@ pub(super) fn restore_unknown_fields(target: &mut serde_json::Value, unknown: se
 }
 
 impl QueueStorage {
+    /// Queues sending of a media event whose uploads have all finished, and
+    /// tells observers about its final content.
+    async fn queue_media_event_after_upload(
+        &self,
+        client: &Client,
+        event_txn: OwnedTransactionId,
+        new_content: SerializableEventContent,
+        new_updates: &mut Vec<RoomSendQueueUpdate>,
+    ) -> Result<(), RoomSendQueueError> {
+        // Indicates observers that the upload finished, by editing the local
+        // echo for the event into its final form before sending.
+        new_updates.push(RoomSendQueueUpdate::ReplacedLocalEvent {
+            transaction_id: event_txn.clone(),
+            new_content: new_content.clone(),
+        });
+
+        trace!(%event_txn, "queueing media event after successfully uploading media(s)");
+
+        client
+            .state_store()
+            .save_send_queue_request(
+                &self.room_id,
+                event_txn,
+                MilliSecondsSinceUnixEpoch::now(),
+                new_content.into(),
+                Self::HIGH_PRIORITY,
+            )
+            .await
+            .map_err(RoomSendQueueStorageError::StateStoreError)?;
+
+        Ok(())
+    }
+
     /// Consumes a finished upload and queues sending of the final media event.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn handle_dependent_finish_upload(
@@ -807,28 +844,7 @@ impl QueueStorage {
             extra_content,
         )?;
 
-        // Indicates observers that the upload finished, by editing the local
-        // echo for the event into its final form before sending.
-        new_updates.push(RoomSendQueueUpdate::ReplacedLocalEvent {
-            transaction_id: event_txn.clone(),
-            new_content: new_content.clone(),
-        });
-
-        trace!(%event_txn, "queueing media event after successfully uploading media(s)");
-
-        client
-            .state_store()
-            .save_send_queue_request(
-                &self.room_id,
-                event_txn,
-                MilliSecondsSinceUnixEpoch::now(),
-                new_content.into(),
-                Self::HIGH_PRIORITY,
-            )
-            .await
-            .map_err(RoomSendQueueStorageError::StateStoreError)?;
-
-        Ok(())
+        self.queue_media_event_after_upload(client, event_txn, new_content, new_updates).await
     }
 
     /// Consumes a finished gallery upload and queues sending of the final
@@ -888,28 +904,7 @@ impl QueueStorage {
             item_extra_content,
         )?;
 
-        // Indicates observers that the upload finished, by editing the local
-        // echo for the event into its final form before sending.
-        new_updates.push(RoomSendQueueUpdate::ReplacedLocalEvent {
-            transaction_id: event_txn.clone(),
-            new_content: new_content.clone(),
-        });
-
-        trace!(%event_txn, "queueing media event after successfully uploading media(s)");
-
-        client
-            .state_store()
-            .save_send_queue_request(
-                &self.room_id,
-                event_txn,
-                MilliSecondsSinceUnixEpoch::now(),
-                new_content.into(),
-                Self::HIGH_PRIORITY,
-            )
-            .await
-            .map_err(RoomSendQueueStorageError::StateStoreError)?;
-
-        Ok(())
+        self.queue_media_event_after_upload(client, event_txn, new_content, new_updates).await
     }
 
     /// Consumes a finished file or thumbnail upload and queues the dependent

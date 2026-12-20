@@ -165,6 +165,8 @@ use matrix_sdk_base::{
 };
 use matrix_sdk_common::{boxed_into_future, locks::Mutex as SyncMutex};
 use mime::Mime;
+#[cfg(feature = "unstable-msc4274")]
+use ruma::events::room::message::RoomMessageEventContent;
 #[cfg(feature = "unstable-msc4354")]
 use ruma::events::sticky::StickyDurationMs;
 use ruma::{
@@ -175,10 +177,7 @@ use ruma::{
         AnyMessageLikeEventContent, Mentions, MessageLikeEventContent as _, TimelineEventType,
         reaction::ReactionEventContent,
         relation::Annotation,
-        room::{
-            MediaSource,
-            message::{FormattedBody, RoomMessageEventContent},
-        },
+        room::{MediaSource, message::FormattedBody},
     },
     serde::Raw,
 };
@@ -1921,14 +1920,13 @@ impl QueueStorage {
     #[allow(clippy::too_many_arguments)]
     async fn push_media(
         &self,
-        event: RoomMessageEventContent,
         content_type: Mime,
         send_event_txn: OwnedTransactionId,
         created_at: MilliSecondsSinceUnixEpoch,
         upload_file_txn: OwnedTransactionId,
         file_media_request: MediaRequestParameters,
         thumbnail: Option<QueueThumbnailInfo>,
-        extra_content: Option<serde_json::Map<String, serde_json::Value>>,
+        finish_upload: impl FnOnce(Option<FinishUploadThumbnailInfo>) -> DependentQueuedRequestKind,
     ) -> Result<(), RoomSendQueueStorageError> {
         let guard = self.store.lock().await;
         let client = guard.client()?;
@@ -1957,12 +1955,7 @@ impl QueueStorage {
                 &upload_file_txn,
                 send_event_txn.clone().into(),
                 created_at,
-                DependentQueuedRequestKind::FinishUpload {
-                    local_echo: Box::new(event),
-                    file_upload: upload_file_txn.clone(),
-                    thumbnail_info,
-                    extra_content,
-                },
+                finish_upload(thumbnail_info),
             )
             .await?;
 
@@ -2347,37 +2340,22 @@ impl QueueStorage {
                     thumbnail_info,
                     extra_content,
                 } => {
-                    let upload_thumbnail_txn = thumbnail_info.map(|info| info.txn);
-
-                    // If one of the uploads wedged, the media event is wedged
-                    // too.
-                    let send_error = media_upload_errors.remove(&file_upload).or_else(|| {
-                        upload_thumbnail_txn
-                            .as_ref()
-                            .and_then(|txn| media_upload_errors.remove(&**txn))
-                    });
+                    let serialized_event = upload::merge_extra_content(
+                        SerializableEventContent::new(&(*local_echo).into()).ok()?,
+                        extra_content,
+                    )
+                    .ok()?;
 
                     // Materialize as an event local echo.
-                    Some(LocalEcho {
-                        transaction_id: dep.own_transaction_id.clone().into(),
-                        content: LocalEchoContent::Event {
-                            serialized_event: upload::merge_extra_content(
-                                SerializableEventContent::new(&(*local_echo).into()).ok()?,
-                                extra_content,
-                            )
-                            .ok()?,
-                            send_handle: SendHandle {
-                                room: room.clone(),
-                                transaction_id: dep.own_transaction_id.into(),
-                                media_handles: vec![MediaHandles {
-                                    upload_thumbnail_txn,
-                                    upload_file_txn: file_upload,
-                                }],
-                                created_at: dep.created_at,
-                            },
-                            send_error,
-                        },
-                    })
+                    Some(Self::create_media_local_echo(
+                        dep.own_transaction_id,
+                        room,
+                        dep.created_at,
+                        serialized_event,
+                        file_upload,
+                        thumbnail_info,
+                        &mut media_upload_errors,
+                    ))
                 }
 
                 #[cfg(feature = "unstable-msc4274")]
@@ -2400,6 +2378,42 @@ impl QueueStorage {
             });
 
         Ok(local_requests.chain(reactions_and_medias).collect())
+    }
+
+    /// Create a local echo for an event whose single media (and its optional
+    /// thumbnail) is being uploaded.
+    fn create_media_local_echo(
+        transaction_id: ChildTransactionId,
+        room: &RoomSendQueue,
+        created_at: MilliSecondsSinceUnixEpoch,
+        serialized_event: SerializableEventContent,
+        file_upload: OwnedTransactionId,
+        thumbnail_info: Option<FinishUploadThumbnailInfo>,
+        media_upload_errors: &mut HashMap<OwnedTransactionId, QueueWedgeError>,
+    ) -> LocalEcho {
+        let upload_thumbnail_txn = thumbnail_info.map(|info| info.txn);
+
+        // If one of the uploads wedged, the media event is wedged too.
+        let send_error = media_upload_errors.remove(&file_upload).or_else(|| {
+            upload_thumbnail_txn.as_ref().and_then(|txn| media_upload_errors.remove(&**txn))
+        });
+
+        LocalEcho {
+            transaction_id: transaction_id.clone().into(),
+            content: LocalEchoContent::Event {
+                serialized_event,
+                send_handle: SendHandle {
+                    room: room.clone(),
+                    transaction_id: transaction_id.into(),
+                    media_handles: vec![MediaHandles {
+                        upload_thumbnail_txn,
+                        upload_file_txn: file_upload,
+                    }],
+                    created_at,
+                },
+                send_error,
+            },
+        }
     }
 
     /// Create a local echo for a gallery event.
