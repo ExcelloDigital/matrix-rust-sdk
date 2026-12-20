@@ -304,6 +304,10 @@ pub enum DependentQueuedRequestKind {
     /// Finish a sticker upload by updating references to the media cache and
     /// sending the final sticker event with the remote MXC URI, or the
     /// encrypted file in an encrypted room.
+    ///
+    /// An SDK build that predates this variant can't deserialize it: while one
+    /// is stored, that build fails to load the room's dependent requests, as
+    /// it would for any other unknown variant.
     FinishStickerUpload {
         /// Local echo for the sticker (containing the local MXC URIs).
         ///
