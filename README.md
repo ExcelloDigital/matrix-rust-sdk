@@ -1,3 +1,24 @@
+## About this fork
+
+This branch is a fork of [matrix-rust-sdk](https://github.com/matrix-org/matrix-rust-sdk),
+based on upstream commit `9d714f97fa147a8065902c60c3551be591fff77f`.
+
+It adds sending stickers whose image is uploaded with the event, through the
+send queue:
+
+- `RoomSendQueue::send_sticker` in `matrix-sdk`,
+- `Timeline::send_sticker` in `matrix-sdk-ui`,
+- `Timeline::upload_and_send_sticker` in the FFI bindings.
+
+In an encrypted room the image is encrypted before it is uploaded, and the
+`m.sticker` event carries the encrypted file (`file`) instead of a plain `url`.
+Some clients may not display stickers with an encrypted file.
+
+Like upstream, this fork is licensed under the Apache License 2.0 (see
+[LICENSE](LICENSE)); use it freely under those terms.
+
+---
+
 <h1 align="center">Matrix Rust SDK</h1>
 
 <div align="center">
