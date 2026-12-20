@@ -47,7 +47,7 @@ use ruma::{
         reaction::ReactionEventContent,
         receipt::{Receipt, ReceiptEventContent, ReceiptThread, ReceiptType},
         relation::{Annotation, RelationType},
-        room::message::{MessageType, Relation},
+        room::message::{MessageType, Relation, RoomMessageEventContent},
     },
     room_version_rules::RoomVersionRules,
 };
@@ -77,7 +77,7 @@ use super::{
 };
 use crate::{
     timeline::{
-        MsgLikeContent, MsgLikeKind, Room, SendTarget, TimelineEventFilterFn,
+        MsgLikeContent, MsgLikeKind, Room, SendTarget, Sticker, TimelineEventFilterFn,
         TimelineEventFocusThreadMode,
         algorithms::rfind_event_by_item_id,
         controller::decryption_retry_task::compute_redecryption_candidates,
@@ -1084,15 +1084,6 @@ impl<P: RoomDataProvider> TimelineController<P> {
         txn_id: &TransactionId,
         content: AnyMessageLikeEventContent,
     ) -> bool {
-        let AnyMessageLikeEventContent::RoomMessage(content) = content else {
-            // Ideally, we'd support replacing local echoes for a reaction,
-            // etc., but handling RoomMessage should be sufficient in most
-            // cases. Worst case, the local echo will be sent Soon™ and we'll
-            // get another chance at editing the event then.
-            warn!("Replacing a local echo for a non-RoomMessage-like event NYI");
-            return false;
-        };
-
         let mut state = self.state.write().await;
         let mut txn = state.transaction();
 
@@ -1100,7 +1091,10 @@ impl<P: RoomDataProvider> TimelineController<P> {
             rfind_event_item(&txn.items, |it| it.transaction_id() == Some(txn_id))
         else {
             // Not a standalone item: maybe one of our pending edits.
-            if let Some(Relation::Replacement(replacement)) = content.relates_to
+            if let AnyMessageLikeEventContent::RoomMessage(RoomMessageEventContent {
+                relates_to: Some(Relation::Replacement(replacement)),
+                ..
+            }) = content
                 && txn.meta.aggregations.replace_local_edit(
                     txn_id,
                     replacement,
@@ -1115,6 +1109,37 @@ impl<P: RoomDataProvider> TimelineController<P> {
 
             debug!("Can't find local echo to replace");
             return false;
+        };
+
+        let prev_content = prev_item.content();
+        let new_content = match content {
+            AnyMessageLikeEventContent::RoomMessage(content) => TimelineItemContent::message(
+                content.msgtype,
+                content.mentions,
+                prev_content.thread_root(),
+                prev_content.in_reply_to(),
+                prev_content.thread_summary(),
+            ),
+
+            // The sticker media upload finished: its source changed.
+            AnyMessageLikeEventContent::Sticker(content) => {
+                TimelineItemContent::MsgLike(MsgLikeContent {
+                    kind: MsgLikeKind::Sticker(Sticker { content }),
+                    in_reply_to: prev_content.in_reply_to(),
+                    thread_root: prev_content.thread_root(),
+                    thread_summary: prev_content.thread_summary(),
+                })
+            }
+
+            _ => {
+                // Ideally, we'd support replacing local echoes for a reaction,
+                // etc., but handling room messages and stickers should be
+                // sufficient in most cases. Worst case, the local echo will be
+                // sent Soon™ and we'll get another chance at editing the event
+                // then.
+                warn!("Replacing a local echo for a non-RoomMessage-like event NYI");
+                return false;
+            }
         };
 
         // Reuse the previous local echo's state, but reset the send state to
@@ -1133,13 +1158,7 @@ impl<P: RoomDataProvider> TimelineController<P> {
 
         // Replace the local-related state (kind) and the content state.
         let new_item = TimelineItem::new(
-            prev_item.with_kind(ti_kind).with_content(TimelineItemContent::message(
-                content.msgtype,
-                content.mentions,
-                prev_item.content().thread_root(),
-                prev_item.content().in_reply_to(),
-                prev_item.content().thread_summary(),
-            )),
+            prev_item.with_kind(ti_kind).with_content(new_content),
             prev_item.internal_id.to_owned(),
         );
 

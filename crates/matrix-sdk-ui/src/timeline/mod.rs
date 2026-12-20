@@ -28,7 +28,7 @@ use futures_core::Stream;
 use imbl::Vector;
 use matrix_sdk::{
     Result,
-    attachment::{AttachmentInfo, Thumbnail},
+    attachment::{AttachmentInfo, StickerConfig, Thumbnail},
     deserialized_responses::TimelineEvent,
     event_cache::{EventCacheDropHandles, EventFocusThreadMode},
     room::{
@@ -740,6 +740,49 @@ impl Timeline {
         config: AttachmentConfig,
     ) -> SendAttachment<'_> {
         SendAttachment::new(self, source.into(), mime_type, config)
+    }
+
+    /// Sends a sticker to the room, uploading its image through the send
+    /// queue.
+    ///
+    /// In an encrypted room, the image is encrypted before being uploaded, and
+    /// the `m.sticker` event refers to the encrypted file. In a threaded
+    /// timeline, the sticker is sent in the thread, unless the `config` already
+    /// has a relation.
+    ///
+    /// The image and its optional thumbnail are stored in the media cache and
+    /// can be retrieved at any time, by calling
+    /// [`Media::get_media_content()`] with the `MediaSource` that can be found
+    /// in the corresponding `TimelineEventItem`, and using a
+    /// `MediaFormat::File`.
+    ///
+    /// # Arguments
+    ///
+    /// - `source` - The source of the sticker's image.
+    /// - `mime_type` - The image's mime type.
+    /// - `body` - A textual description of the sticker.
+    /// - `config` - A sticker configuration object containing details about the
+    ///   image like a thumbnail, its size, etc.
+    ///
+    /// [`Media::get_media_content()`]: matrix_sdk::Media::get_media_content
+    #[instrument(skip_all)]
+    pub async fn send_sticker(
+        &self,
+        source: impl Into<AttachmentSource>,
+        mime_type: Mime,
+        body: impl Into<String>,
+        mut config: StickerConfig,
+    ) -> Result<SendHandle, Error> {
+        let (data, _filename) = source.into().try_into_bytes_and_filename()?;
+
+        if config.relates_to.is_none()
+            && let Some(reply) = self.infer_reply(None).await
+            && let Some(thread_root) = self.controller.thread_root()
+        {
+            config.relates_to = Some(Relation::Thread(Thread::plain(thread_root, reply.event_id)));
+        }
+
+        Ok(self.room().send_queue().send_sticker(body, mime_type, data, config).await?)
     }
 
     /// Replaces the attachment of a message the current user sent, or adds one

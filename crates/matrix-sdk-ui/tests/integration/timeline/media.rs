@@ -21,7 +21,7 @@ use futures_util::StreamExt;
 use matrix_sdk::attachment::{AttachmentInfo, BaseFileInfo};
 use matrix_sdk::{
     Client, assert_let_timeout,
-    attachment::Thumbnail,
+    attachment::{BaseImageInfo, StickerConfig, Thumbnail},
     media::{MediaFormat, MediaRequestParameters, MediaThumbnailSettings},
     send_queue::AbstractProgress,
     test_utils::mocks::MatrixMockServer,
@@ -39,9 +39,13 @@ use matrix_sdk_ui::timeline::{GalleryConfig, GalleryItemInfo};
 use ruma::events::room::message::GalleryItemType;
 use ruma::{
     OwnedMxcUri, RoomId, event_id,
-    events::room::{
-        MediaSource,
-        message::{MessageType, TextMessageEventContent},
+    events::{
+        MessageLikeEventType,
+        room::{
+            MediaSource,
+            message::{MessageType, TextMessageEventContent},
+        },
+        sticker::StickerMediaSource,
     },
     mxc_uri, owned_mxc_uri, room_id, uint,
 };
@@ -212,6 +216,130 @@ async fn test_send_attachment_from_file() -> TestResult {
             Some(VectorDiff::Insert { index: 1, value: remote_event }) = timeline_stream.next()
         );
         assert_eq!(remote_event.event_id().unwrap(), "$media");
+    }
+
+    // That's all, folks!
+    assert_pending!(timeline_stream);
+    Ok(())
+}
+
+#[async_test]
+async fn test_send_sticker_in_thread() -> TestResult {
+    let mock = MatrixMockServer::new().await;
+    let client = mock.client_builder().build().await;
+
+    mock.mock_authenticated_media_config().ok_default().mount().await;
+    mock.mock_room_state_encryption().plain().mount().await;
+
+    let room_id = room_id!("!a98sd12bjh:example.org");
+    let room = mock.sync_joined_room(&client, room_id).await;
+    let timeline = room.timeline().await?;
+
+    let (items, mut timeline_stream) =
+        timeline.subscribe_filter_map(|item| item.as_event().cloned()).await;
+
+    assert!(items.is_empty());
+
+    let event_id = event_id!("$event");
+    let f = EventFactory::new();
+    mock.sync_room(
+        &client,
+        JoinedRoomBuilder::new(room_id)
+            .add_timeline_event(f.text_msg("hello").sender(User::Alice).event_id(event_id)),
+    )
+    .await;
+
+    // Sanity check.
+    assert_let_timeout!(Some(VectorDiff::PushBack { value: item }) = timeline_stream.next());
+    assert_let!(Some(msg) = item.content().as_message());
+    assert_eq!(msg.body(), "hello");
+
+    // No other updates.
+    assert_pending!(timeline_stream);
+
+    // Set up mocks for the image upload and the sticker event.
+    mock.mock_upload()
+        .expect_mime_type("image/png")
+        .with_delay(Duration::from_secs(1))
+        .ok(mxc_uri!("mxc://sdk.rs/sticker"))
+        .mock_once()
+        .mount()
+        .await;
+
+    mock.mock_room_send()
+        .for_type(MessageLikeEventType::Sticker)
+        .ok(event_id!("$sticker"))
+        .mock_once()
+        .mount()
+        .await;
+
+    // Queue sending of a sticker in the thread.
+    let thread_timeline = room
+        .timeline_builder()
+        .with_focus(TimelineFocus::Thread { thread_id: event_id.to_owned() })
+        .build()
+        .await?;
+    let source = AttachmentSource::Data {
+        bytes: b"hello world".to_vec(),
+        filename: "sticker.png".to_owned(),
+    };
+    let config = StickerConfig::new().info(BaseImageInfo {
+        height: Some(uint!(256)),
+        width: Some(uint!(256)),
+        ..Default::default()
+    });
+    thread_timeline.send_sticker(source, mime::IMAGE_PNG, "Happy face", config).await?;
+
+    {
+        assert_let_timeout!(Some(VectorDiff::PushBack { value: item }) = timeline_stream.next());
+        assert_matches!(item.send_state(), Some(EventSendState::NotSentYet { progress: None }));
+        assert_let!(Some(sticker) = item.content().as_sticker());
+        assert_eq!(sticker.content().body, "Happy face");
+
+        // The URI refers to the local cache.
+        assert_let!(StickerMediaSource::Plain(uri) = &sticker.content().source);
+        assert!(uri.to_string().contains("localhost"));
+
+        // The sticker should be considered part of the thread.
+        let aggregated = item.content().as_msglike().unwrap();
+        assert!(aggregated.is_threaded());
+    }
+
+    // Eventually, the sticker is updated with the final MXC ID.
+    loop {
+        assert_let_timeout!(
+            Duration::from_secs(3),
+            Some(VectorDiff::Set { index: 1, value: item }) = timeline_stream.next()
+        );
+        assert_let!(Some(sticker) = item.content().as_sticker());
+        assert!(item.content().as_msglike().unwrap().is_threaded());
+        assert_let!(StickerMediaSource::Plain(uri) = &sticker.content().source);
+
+        if *uri == "mxc://sdk.rs/sticker" {
+            break;
+        }
+
+        // Until then, the URI still refers to the local cache.
+        assert!(uri.to_string().contains("localhost"));
+    }
+
+    // And eventually the event itself is sent.
+    {
+        assert_let_timeout!(
+            Some(VectorDiff::Set { index: 1, value: item }) = timeline_stream.next()
+        );
+        assert_matches!(item.send_state(), Some(EventSendState::Sent{ event_id }) => {
+            assert_eq!(event_id, "$sticker");
+        });
+
+        // Since it's sent, it's inserted in the Event Cache, and becomes a
+        // remote event.
+        assert_let_timeout!(Some(VectorDiff::Remove { index: 1 }) = timeline_stream.next());
+        assert_let_timeout!(
+            Some(VectorDiff::Insert { index: 1, value: remote_event }) = timeline_stream.next()
+        );
+        assert_eq!(remote_event.event_id().unwrap(), "$sticker");
+        assert!(remote_event.content().as_sticker().is_some());
     }
 
     // That's all, folks!
