@@ -21,7 +21,8 @@ use anyhow::{Context, Result};
 use eyeball_im::VectorDiff;
 use matrix_sdk::{
     attachment::{
-        AttachmentInfo, BaseAudioInfo, BaseFileInfo, BaseImageInfo, BaseVideoInfo, Thumbnail,
+        AttachmentInfo, BaseAudioInfo, BaseFileInfo, BaseImageInfo, BaseVideoInfo, StickerConfig,
+        Thumbnail,
     },
     event_cache::PaginationStatus,
     room::edit::EditedContent as SdkEditedContent,
@@ -528,6 +529,46 @@ impl Timeline {
             Ok(handle) => Ok(Arc::new(SendHandle::new(handle))),
             Err(err) => {
                 error!("error when sending a sticker: {err}");
+                Err(err.into())
+            }
+        }
+    }
+
+    /// Uploads an image and sends it as a sticker, through the send queue.
+    ///
+    /// In an encrypted room, the image is encrypted before being uploaded, and
+    /// the sticker refers to the encrypted file. In a threaded timeline, the
+    /// sticker is sent in the thread.
+    ///
+    /// # Arguments
+    ///
+    /// - `body` - A textual description of the sticker.
+    /// - `source` - The image to upload.
+    /// - `image_info` - Metadata about the image. Its `mimetype` is required.
+    /// - `thumbnail_source` - An optional thumbnail for the image, described by
+    ///   the `thumbnail_info` of `image_info`.
+    pub async fn upload_and_send_sticker(
+        self: Arc<Self>,
+        body: String,
+        source: UploadSource,
+        image_info: ImageInfo,
+        thumbnail_source: Option<UploadSource>,
+    ) -> Result<Arc<SendHandle>, ClientError> {
+        let mime_type = image_info
+            .mimetype
+            .as_deref()
+            .ok_or(RoomError::InvalidAttachmentMimeType)?
+            .parse::<Mime>()
+            .map_err(|_| RoomError::InvalidAttachmentMimeType)?;
+        let info =
+            BaseImageInfo::try_from(&image_info).map_err(|_| RoomError::InvalidAttachmentData)?;
+        let thumbnail = build_thumbnail_info(thumbnail_source, image_info.thumbnail_info)?;
+        let config = StickerConfig::new().info(info).thumbnail(thumbnail);
+
+        match self.inner.send_sticker(source, mime_type, body, config).await {
+            Ok(handle) => Ok(Arc::new(SendHandle::new(handle))),
+            Err(err) => {
+                error!("error when uploading and sending a sticker: {err}");
                 Err(err.into())
             }
         }
